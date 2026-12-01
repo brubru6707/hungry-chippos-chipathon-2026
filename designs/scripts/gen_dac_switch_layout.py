@@ -79,10 +79,10 @@ PFET_GAP = -0.15  # um "gap" (negative = overlap) between parallel PMOS instance
 # PFET_GAP=0.1 left a real 0.102um nwell-to-nwell gap, i.e. ~1:1 mapping).
 
 
-def _fet_params(w_gate, l_gate, sd_lbl, g_lbl, sub_lbl):
+def _fet_params(w_gate, l_gate, sd_lbl, g_lbl, sub_lbl, bulk="Bulk Tie"):
     return dict(
         volt="3.3V",
-        bulk="Bulk Tie",
+        bulk=bulk,
         w_gate=w_gate,
         l_gate=l_gate,
         ld=0.52,
@@ -108,6 +108,142 @@ def _add_pcell(layout, top, pcell_name, params, trans):
     pc = layout.add_pcell_variant(GF180_LIB, pcell_id, params)
     inst = top.insert(db.CellInstArray(pc, trans))
     return inst
+
+
+# ----------------------------------------------------------------------
+# Well / substrate tap placement  (2026-12 salicide fix)
+#
+# gf180mcu diffusion is salicided: the silicide on top of a COMP island
+# conducts across the n+/p+ boundary, so a tap that BUTTS a source/drain is
+# shorted to it. The PDK PCell's bulk="Bulk Tie" always butts its tap
+# against the RIGHT-hand diffusion (the second sd_lbl entry). That is only
+# legal when that diffusion is the supply the tap belongs to (a rail-tied
+# source). Neither the DRC nor the LVS deck models the silicide, so a
+# layout with the tap butted against an output still reads "clean" and
+# "netlists match" -- which is how every cell here shipped with its drain
+# on the tap side. designs/scripts/check_butted_taps.py is the check that
+# does see it.
+#
+# _fet_cell() makes the choice explicit per device. sd_lbl is always given
+# as [left_name, right_name] = the PHYSICAL left/right diffusion, and the
+# left/gate/right pads land at the same coordinates in every mode, so the
+# signal routing of a cell does not depend on where its tap sits:
+#   tap="right"  : PCell Bulk Tie as drawn; tap butts the RIGHT diffusion.
+#                  Use only when the right diffusion is the tap's supply.
+#   tap="left"   : the same PCell mirrored about its gate axis; tap butts
+#                  the LEFT diffusion. Use when the left one is the supply.
+#   tap="spaced" : bulk="None" device plus a separate tap drawn TAP_GAP
+#                  away on the right -- touches neither diffusion. For
+#                  devices with no supply terminal (transfer gates).
+#   tap="none"   : bulk="None", no tap. The well/substrate must be tied by
+#                  a neighbour (shared p-substrate, or a merged nwell).
+TAP_GAP = 0.33     # COMP-to-COMP gap, S/D edge to a spaced tap: the device
+                   # implant runs 0.17 past its COMP, then the tap's own
+                   # implant needs 0.16 to its COMP (NP.3/PP.3 0.16 space to
+                   # the opposite COMP, NP.5/PP.5 0.16 enclosure); also
+                   # >= DF.3a's 0.28 COMP space
+TAP_W = 0.44       # spaced-tap COMP width: 0.22 contact + 0.11 each side
+TAP_IMP_ENC = 0.16  # tap implant enclosure of the tap COMP
+TAP_NW_ENC = 0.43   # nwell enclosure of a spaced n-tap (DF.4c needs 0.12)
+PFET_NW_Y = 0.69    # nwell y-enclosure of the PMOS COMP, matched to the
+                    # Bulk Tie PCell so every PMOS row has the same height
+                    # whichever tap mode its devices use
+_FET_SEQ = [0]
+
+
+def _fet_cell(layout, kind, w_gate, l_gate, sd_lbl, g_lbl, sub_lbl, tap):
+    """Build one transistor as its own flattened cell and return it.
+
+    kind: "pfet" | "nfet". sd_lbl: [left_name, right_name]. g_lbl: [name].
+    sub_lbl: label for the tap's M1 pad (ignored for tap="none").
+    See the block comment above for `tap`.
+    """
+    assert tap in ("left", "right", "spaced", "none"), tap
+    assert kind in ("pfet", "nfet"), kind
+    dbu = layout.dbu
+    _FET_SEQ[0] += 1
+    cell = layout.create_cell("fetdev_%s_%d" % (kind, _FET_SEQ[0]))
+    li_comp, li_nw = layout.layer(22, 0), layout.layer(21, 0)
+    li_np, li_pp = layout.layer(32, 0), layout.layer(31, 0)
+    li_con, li_m1, li_lbl = layout.layer(33, 0), layout.layer(34, 0), layout.layer(34, 10)
+
+    def um(v):
+        return int(round(v / dbu))
+
+    butted = tap in ("left", "right")
+    # the PCell labels its diffusions left-to-right; mirroring swaps the
+    # sides, so hand it the names pre-swapped
+    pc_sd = [sd_lbl[1], sd_lbl[0]] if tap == "left" else list(sd_lbl)
+    params = _fet_params(w_gate, l_gate, pc_sd, g_lbl, sub_lbl if butted else "",
+                         bulk="Bulk Tie" if butted else "None")
+    _add_pcell(layout, cell, kind, params, db.Trans())
+    cell.flatten(True)
+
+    if tap == "left":
+        lab = _labels(cell, li_lbl, "")
+        axis2 = um(lab[sd_lbl[0]][0] + lab[sd_lbl[1]][0])   # 2 x gate-axis x
+        mirror = db.Trans(db.Trans.M90, axis2, 0)
+        for li in layout.layer_indexes():
+            shapes = cell.shapes(li)
+            texts = [(s.text.string, s.text.x, s.text.y) for s in shapes.each() if s.is_text()]
+            for s in [s for s in shapes.each() if s.is_text()]:
+                shapes.erase(s)
+            shapes.transform(mirror)
+            for string, x, y in texts:     # keep label text unmirrored
+                shapes.insert(db.Text(string, axis2 - x, y))
+
+    comp = db.Region(cell.begin_shapes_rec(li_comp)).bbox()
+    if kind == "pfet" and not butted:
+        # same nwell height as a Bulk Tie device (see PFET_NW_Y)
+        nw = db.Region(cell.begin_shapes_rec(li_nw)).bbox()
+        cell.shapes(li_nw).insert(db.Box(
+            nw.left, comp.bottom - um(PFET_NW_Y), nw.right, comp.top + um(PFET_NW_Y)))
+
+    if tap == "spaced":
+        li_dev_imp, li_tap_imp = (li_pp, li_np) if kind == "pfet" else (li_np, li_pp)
+        dev_imp = db.Region(cell.begin_shapes_rec(li_dev_imp)).bbox()
+        x0 = comp.right + um(TAP_GAP)
+        x1 = x0 + um(TAP_W)
+        assert x0 - dev_imp.right >= um(TAP_IMP_ENC) - 1, "tap too close to the device implant"
+        cell.shapes(li_comp).insert(db.Box(x0, comp.bottom, x1, comp.top))
+        # tap implant abuts the device implant (no overlap, no sliver gap)
+        cell.shapes(li_tap_imp).insert(db.Box(
+            dev_imp.right, comp.bottom - um(TAP_IMP_ENC),
+            x1 + um(TAP_IMP_ENC), comp.top + um(TAP_IMP_ENC)))
+        if kind == "pfet":
+            cell.shapes(li_nw).insert(db.Box(
+                comp.right, comp.bottom - um(PFET_NW_Y),
+                x1 + um(TAP_NW_ENC), comp.top + um(PFET_NW_Y)))
+        # contact column, 0.22 cuts on a 0.50 pitch (CO.2a 0.25 space),
+        # centred on the tap; >= 0.11 COMP enclosure at the ends
+        cx = (x0 + x1) // 2
+        cy = (comp.bottom + comp.top) // 2
+        h = comp.height()
+        n = max(1, int((h - um(0.22) - 2 * um(0.11)) // um(0.50)) + 1)
+        half, pitch = um(0.11), um(0.50)
+        ys = [cy + int(round((k - (n - 1) / 2.0) * pitch)) for k in range(n)]
+        for y in ys:
+            cell.shapes(li_con).insert(db.Box(cx - half, y - half, cx + half, y + half))
+        # M1 strap over the cuts: 0.08 side enclosure, and tall enough for
+        # M1.3's 0.1444 um^2 min area even with a single cut
+        m1_hy = max(ys[-1] - ys[0] + 2 * half + 2 * um(0.08), um(0.40)) // 2
+        cell.shapes(li_m1).insert(db.Box(
+            cx - half - um(0.08), cy - m1_hy, cx + half + um(0.08), cy + m1_hy))
+        cell.shapes(li_lbl).insert(db.Text(sub_lbl, cx, cy))
+    return cell
+
+
+def _fet_place(top, cell, x=0.0, y=0.0):
+    """Instantiate a _fet_cell() device with its PCell origin at (x, y) um."""
+    dbu = top.layout().dbu
+    top.insert(db.CellInstArray(
+        cell.cell_index(), db.Trans(db.Vector(int(round(x / dbu)), int(round(y / dbu))))))
+
+
+def _fet_bbox(cell):
+    """(x0, y0, x1, y1) um of a _fet_cell() device, relative to its origin."""
+    b, d = cell.bbox(), cell.layout().dbu
+    return (b.left * d, b.bottom * d, b.right * d, b.top * d)
 
 
 def _labels(top, li_label, prefix):
@@ -374,20 +510,15 @@ def build_driver_cell(
     li_m3 = layout.layer(42, 0)
 
     # --- PMOS row: pfet_count parallel devices, tied together ---
-    pfet_insts = []
+    # tap="left": source (VDD) is the left diffusion and the nwell tap butts
+    # it. The drain (VOUT) on the right touches no tap. (Before 2026-12 the
+    # tap was on the right, butted against VOUT -- a salicide short to VDD.)
     x = 0.0
     for i in range(pfet_count):
-        sub = f"pvdd{i}"
-        params = _fet_params(pfet_w, l_gate, [f"ps{i}", f"pd{i}"], [f"pg{i}"], sub)
-        tr = db.Trans(db.Vector(int(round(x / dbu)), 0))
-        pfet_insts.append(_add_pcell(layout, top, "pfet", params, tr))
-        # measure this instance's width by instantiating standalone to get pitch
-        probe_layout = db.Layout()
-        probe_top = probe_layout.create_cell("probe")
-        _add_pcell(probe_layout, probe_top, "pfet", params, db.Trans())
-        probe_top.flatten(1)
-        w = probe_top.bbox().width() * probe_layout.dbu
-        x += w + PFET_GAP
+        dev = _fet_cell(layout, "pfet", pfet_w, l_gate, [f"ps{i}", f"pd{i}"], [f"pg{i}"], f"pvdd{i}", tap="left")
+        _fet_place(top, dev, x, 0.0)
+        bb = _fet_bbox(dev)
+        x += (bb[2] - bb[0]) + PFET_GAP
 
     top.flatten(1)
     pfet_bbox = top.bbox()
@@ -395,18 +526,15 @@ def build_driver_cell(
     pfet_ymax = pfet_bbox.top * dbu
 
     # --- NMOS row, placed below with NWELL_GAP clearance ---
-    probe_layout = db.Layout()
-    probe_top = probe_layout.create_cell("probe")
-    nfet_params = _fet_params(nfet_w, l_gate, ["ns0", "nd0"], ["ng0"], "ngnd0")
-    _add_pcell(probe_layout, probe_top, "nfet", nfet_params, db.Trans())
-    probe_top.flatten(1)
-    nfet_bbox_probe = probe_top.bbox()
-    nfet_top_at_origin = nfet_bbox_probe.top * probe_layout.dbu
-    nfet_bot_at_origin = nfet_bbox_probe.bottom * probe_layout.dbu
+    # tap="left" again: source (GND) left with the substrate tap butted to
+    # it, drain (VOUT) right and clear of any tap.
+    ndev = _fet_cell(layout, "nfet", nfet_w, l_gate, ["ns0", "nd0"], ["ng0"], "ngnd0", tap="left")
+    nbb = _fet_bbox(ndev)
+    nfet_top_at_origin = nbb[3]
+    nfet_bot_at_origin = nbb[1]
 
     nfet_y = pfet_ymin - NWELL_GAP - nfet_top_at_origin
-    nfet_tr = db.Trans(db.Vector(int(0), int(round(nfet_y / dbu))))
-    _add_pcell(layout, top, "nfet", nfet_params, nfet_tr)
+    _fet_place(top, ndev, 0.0, nfet_y)
     top.flatten(1)
     nfet_ymin = nfet_y + nfet_bot_at_origin
 
@@ -461,10 +589,15 @@ def build_driver_cell(
     # and gate's two shelves sit entirely below pfet_ymin, never overlapping
     # VDD's near-pfet_ymax shelf or GND's near-nfet_ymin one).
     _connect_net_m2_one_side(top, dbu, p_src + p_sub, vdd_y, p_src[0][0], vdd_net, li_m1, li_via1, li_m2, li_m1lbl)
-    # n_src's column must travel out to GND's (outermost) shelf, passing directly
-    # by the NMOS gate's native via pad only ~0.5um away -- jog left first (see
-    # _connect_shelf_m2_offset) to clear it; n_sub (bulk-tap, far from the gate) needs no jog.
-    _connect_shelf_m2_offset(top, dbu, n_src[0], n_src[1], gnd_y, n_src[0], -0.3, li_m1, li_via1, li_m2)
+    # GND: the substrate tap now sits immediately LEFT of the source, with no
+    # other pad between them, so the source ties straight across to the tap
+    # on M2 at the pads' own y and the tap's column alone travels down to
+    # GND's (outermost) shelf. The tap column is ~1.25um from the NMOS gate's
+    # native via pad, so it needs no jog. (The old source column had to jog
+    # left by 0.3 to clear that gate pad; with the tap on the left a jogged
+    # source column would sit 0.09um from the tap column -- an M2.2a notch.)
+    _via_transition(top, dbu, n_src[0], n_src[1], li_m1, li_via1, li_m2)
+    _m2_wire(top, dbu, n_sub[0], n_src[1], n_src[0], n_src[1], li_m2)
     _connect_shelf_m2(top, dbu, [n_sub], gnd_y, n_src[0], li_m1, li_via1, li_m2)
     _add_label(top, dbu, n_src[0], gnd_y, gnd_net, li_m1lbl)
     # Same reasoning as gate_trunk_x below: VOUT's trunk spans the full
@@ -473,7 +606,15 @@ def build_driver_cell(
     # via_transition pad sits at a point's real coordinates no matter where
     # that net's reach/trunk go afterward. Go far right (opposite of
     # gate's far-left) to clear every native pad in the row at once.
-    vout_trunk_x = max(n_src[0], n_sub[0], p_src[0][0], p_sub[0][0], n_drn[0], *[p[0] for p in p_drn]) + 1.3
+    # The trunk x is a top-level pin contract (gen_dac_top_floorplan.py
+    # DRV_PINS "vout"). It used to be max(NMOS tap, first PMOS tap, every
+    # PMOS drain) + 1.3 when the taps sat right of the drains. The taps
+    # moved to the left, so reproduce the same x from where those two taps
+    # were: one tap pitch (= source-to-tap distance) right of the drain.
+    p_tap_pitch = p_src[0][0] - p_sub[0][0]
+    n_tap_pitch = n_src[0] - n_sub[0]
+    vout_trunk_x = max(n_drn[0] + n_tap_pitch, p_drn[0][0] + p_tap_pitch,
+                       *[p[0] for p in p_drn]) + 1.3
     # p_drn's column heads UP to vout_top (away from p_gate, which sits at the
     # BOTTOM of the pfet row) so it never passes p_gate's height -- no jog
     # needed there. n_drn's column heads DOWN to vout_bot, past n_gate's
@@ -496,7 +637,9 @@ def build_driver_cell(
     # height). Route gate on M3 (like VOUT) to sidestep GND entirely; it
     # no longer conflicts with VOUT there since the far-left trunk_x keeps
     # gate's M3 shapes well clear of VOUT's (n_drn[0]-anchored) M3 shapes.
-    gate_trunk_x = min(n_src[0], n_sub[0], p_src[0][0], p_sub[0][0]) - 1.3
+    # Anchored to the SOURCE pads (also a DRV_PINS contract, "gate"); the
+    # taps left of them carry M1/M2 only, so the M3 trunk passes over them.
+    gate_trunk_x = min(n_src[0], p_src[0][0]) - 1.3
     _connect_net_m3_two_sides(
         top, dbu, p_gate, [n_gate], gate_top, gate_bot, gate_trunk_x, gate_net,
         li_m1, li_via1, li_m2, li_via2, li_m3, li_m1lbl,
@@ -513,12 +656,15 @@ def build_tgate_cell(layout, cell_name="tgate", nfet_w=4.0, pfet_w=8.0, l_gate=0
     li_m1, li_m1lbl = layout.layer(34, 0), layout.layer(34, 10)
     li_v1, li_m2, li_v2, li_v3, li_m3, li_m4 = (layout.layer(35, 0), layout.layer(36, 0),
         layout.layer(38, 0), layout.layer(40, 0), layout.layer(42, 0), layout.layer(46, 0))
-    pp = _fet_params(pfet_w, l_gate, ["ps", "pd"], ["pg"], "pvdd")
-    np = _fet_params(nfet_w, l_gate, ["ns", "nd"], ["ng"], "ngnd")
-    _add_pcell(layout, top, "pfet", pp, db.Trans())
+    # tap="spaced": both terminals of a transfer gate are signals (VIN and
+    # DAC_TOP), so neither may touch a tap -- the well/substrate ties are
+    # separate diffusions TAP_GAP clear of the devices.
+    pdev = _fet_cell(layout, "pfet", pfet_w, l_gate, ["ps", "pd"], ["pg"], "pvdd", tap="spaced")
+    ndev = _fet_cell(layout, "nfet", nfet_w, l_gate, ["ns", "nd"], ["ng"], "ngnd", tap="spaced")
+    _fet_place(top, pdev, 0.0, 0.0)
     # A deliberately wide horizontal separation makes the two independent
     # switch legs easy to verify and leaves M3/M4 as true crossing layers.
-    _add_pcell(layout, top, "nfet", np, db.Trans(db.Vector(int(round(18.0/dbu)), int(round(-6.0/dbu)))))
+    _fet_place(top, ndev, 18.0, -6.0)
     top.flatten(1)
     p, n = _labels(top, li_m1lbl, "p"), _labels(top, li_m1lbl, "n")
     pmin, pmax = top.bbox().bottom*dbu, top.bbox().top*dbu
@@ -549,7 +695,12 @@ def build_tgate_cell(layout, cell_name="tgate", nfet_w=4.0, pfet_w=8.0, l_gate=0
 
 
 def _build_nand2_shelf_legacy(layout, cell_name, pfet_w=1.7, nfet_w=1.7, l_gate=0.3):
-    """2-input NAND matching dac/schematic/nand2.sch: 2 parallel PMOS
+    """UNUSED legacy cell, kept for reference only. Do NOT revive as-is: it
+    still uses the raw Bulk Tie PCells with their taps butted against y and
+    mid, which is a salicide short (see the tap-placement note above
+    _fet_cell). build_nand2_cell below is the cell on the chip.
+
+    2-input NAND matching dac/schematic/nand2.sch: 2 parallel PMOS
     (source=DVDD, drain=y, gates=a/b), 2 series NMOS (top: drain=y,
     gate=a, source=mid; bottom: drain=mid, gate=b, source=DVSS). Series
     stacking is realized as two separate PCell instances M1-wired
@@ -703,17 +854,22 @@ def build_nand2_cell(layout, cell_name, pfet_w=1.7, nfet_w=1.7, l_gate=0.3):
     # Two columns make the gate poly stripes physically continuous through
     # both active rows.  The PCell supplies the GF180-compliant active,
     # contacts, wells, and body taps; this cell only supplies connectivity.
-    p_a = _fet_params(pfet_w, l_gate, ["ps_a", "pd_a"], ["pg_a"], "pvdd_a")
-    p_b = _fet_params(pfet_w, l_gate, ["ps_b", "pd_b"], ["pg_b"], "pvdd_b")
-    n_a = _fet_params(nfet_w, l_gate, ["ns_a", "nd_a"], ["ng_a"], "ngnd_a")
-    n_b = _fet_params(nfet_w, l_gate, ["ns_b", "nd_b"], ["ng_b"], "ngnd_b")
+    # Tap placement (salicide: a tap may only butt a diffusion on its own
+    # supply). Both PMOS have source=DVDD on the left -> tap="left". The
+    # series NMOS are DVSS -[a]- mid -[b]- y: n_a's left diffusion is DVSS
+    # -> tap="left"; n_b sits between mid and y, has no supply terminal, and
+    # shares the p-substrate that n_a's tap ties -> tap="none".
+    p_a = _fet_cell(layout, "pfet", pfet_w, l_gate, ["ps_a", "pd_a"], ["pg_a"], "pvdd_a", tap="left")
+    p_b = _fet_cell(layout, "pfet", pfet_w, l_gate, ["ps_b", "pd_b"], ["pg_b"], "pvdd_b", tap="left")
+    n_a = _fet_cell(layout, "nfet", nfet_w, l_gate, ["ns_a", "nd_a"], ["ng_a"], "ngnd_a", tap="left")
+    n_b = _fet_cell(layout, "nfet", nfet_w, l_gate, ["ns_b", "nd_b"], ["ng_b"], "", tap="none")
     # The NAND2 row has no fixed-width constraint.  Keep the A/B columns
     # comfortably apart so the Y trunk has room outside the input taps.
     column_pitch, nmos_y = 12.0, -8.0
-    _add_pcell(layout, top, "pfet", p_a, db.Trans())
-    _add_pcell(layout, top, "pfet", p_b, db.Trans(db.Vector(int(round(column_pitch / dbu)), 0)))
-    _add_pcell(layout, top, "nfet", n_a, db.Trans(db.Vector(0, int(round(nmos_y / dbu)))))
-    _add_pcell(layout, top, "nfet", n_b, db.Trans(db.Vector(int(round(column_pitch / dbu)), int(round(nmos_y / dbu)))))
+    _fet_place(top, p_a, 0.0, 0.0)
+    _fet_place(top, p_b, column_pitch, 0.0)
+    _fet_place(top, n_a, 0.0, nmos_y)
+    _fet_place(top, n_b, column_pitch, nmos_y)
     top.flatten(1)
     p, n = _labels(top, li_m1lbl, "p"), _labels(top, li_m1lbl, "n")
 
@@ -731,17 +887,21 @@ def build_nand2_cell(layout, cell_name, pfet_w=1.7, nfet_w=1.7, l_gate=0.3):
         ))
         _add_label(top, dbu, p[f"pg_{tag}"][0], p[f"pg_{tag}"][1], label, li_m1lbl)
 
-    # M1-only power rails.  The PMOS outer diffusions and nwell taps are VDD;
-    # only the left NMOS outer diffusion and both p-sub taps are GND.
+    # M1-only power rails.  The PMOS left diffusions and their nwell taps
+    # are VDD; the left NMOS's left diffusion and its p-sub tap are GND.
+    # Pin contract with gen_dac_top_floorplan.py NAND2_PINS: the DVDD label
+    # stays at (ps_a.x, vdd_y) and DVSS at (gnd_x, gnd_y).
     vdd_y, gnd_y = 3.00, -10.75
-    _m1_wire(top, dbu, p["ps_a"][0], vdd_y, p["pvdd_b"][0], vdd_y, li_m1)
-    for key in ("ps_a", "pvdd_a", "ps_b", "pvdd_b"):
+    vdd_keys = ("ps_a", "pvdd_a", "ps_b", "pvdd_b")
+    _m1_wire(top, dbu, min(p[k][0] for k in vdd_keys), vdd_y,
+             max(p[k][0] for k in vdd_keys), vdd_y, li_m1)
+    for key in vdd_keys:
         _m1_wire(top, dbu, p[key][0], p[key][1], p[key][0], vdd_y, li_m1)
     _add_label(top, dbu, p["ps_a"][0], vdd_y, "DVDD", li_m1lbl)
 
     gnd_x, gnd_join_y = -2.0, -9.60
-    _m1_wire(top, dbu, gnd_x, gnd_y, n["ngnd_b"][0], gnd_y, li_m1)
-    for key in ("ns_a", "ngnd_a", "ngnd_b"):
+    _m1_wire(top, dbu, gnd_x, gnd_y, n["ns_a"][0], gnd_y, li_m1)
+    for key in ("ns_a", "ngnd_a"):
         _m1_wire(top, dbu, n[key][0], n[key][1], n[key][0], gnd_join_y, li_m1)
         _m1_wire(top, dbu, n[key][0], gnd_join_y, gnd_x, gnd_join_y, li_m1)
     _m1_wire(top, dbu, gnd_x, gnd_join_y, gnd_x, gnd_y, li_m1)

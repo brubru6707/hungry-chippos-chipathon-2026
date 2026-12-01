@@ -71,18 +71,44 @@ Regenerate any generated layout / reference:
 python3 designs/scripts/gen_sar_layout.py            # flat sar_cells.gds
 python3 designs/scripts/gen_sar_layout.py --fold 3   # sar_folded.gds
 python3 designs/scripts/gen_adc_glue_layout.py       # adc_glue.gds
-python3 designs/scripts/gen_adc_chip_top.py          # adc_chip_top.gds (+ taps + dummy fill + self-checks)
+python3 designs/scripts/gen_adc_chip_top.py          # adc_chip_top.gds (+ taps + self-checks; no dummy fill)
 python3 designs/scripts/gen_adc_chip_ref.py          # adc_top_ref.spice
 ```
 
-Chip-only extra checks (both must be clean):
+The DAC cells and the comparator have their own regeneration steps:
+
+```bash
+python3 designs/scripts/gen_dac_switch_layout.py     # unit_switch + inv1/nand2/tgate cells
+python3 designs/scripts/gen_dac_top_floorplan.py     # dac_top_floorplan.gds
+python3 comparator/debugging/fix_butted_taps.py      # idempotent edit of strongarm.gds
+```
+
+Chip-only extra check (must be clean):
 
 ```bash
 cd <run_dir> && python /foss/pdks/gf180mcuD/libs.tech/klayout/tech/drc/run_drc.py \
   --path=.../adc_chip_top.gds --variant=D --run_dir=. --topcell=adc_top \
-  --run_mode=flat --density_only     # whole-die coverage minima (dt-4 fill)
-# same with --antenna_only
+  --run_mode=flat --antenna_only
 ```
+
+The block ships **without dummy fill** (the organizers add fill once at
+padframe level), so `--density_only` fails the whole-die minimums on the
+standalone block by design. Set `ADD_FILL = True` in `gen_adc_chip_top.py`
+to reproduce the filled, density-clean variant.
+
+### Butted-tap (salicide) check
+
+gf180mcu diffusion is salicided, so a well or substrate tap that touches a
+source/drain is shorted to it. The PDK DRC and LVS decks do not model
+this: a layout with a tap butted against an output is still "DRC 0" and
+"Netlists match". Every block and the chip must also pass
+
+```bash
+python3 designs/scripts/check_butted_taps.py <gds> <topcell>    # RESULT: CLEAN
+```
+
+which allows a tap to touch a diffusion only when both are on the same
+net (a supply-tied source).
 
 ## 4 · Gate-by-gate electrical verification
 

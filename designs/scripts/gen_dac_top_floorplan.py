@@ -78,11 +78,13 @@ SAMPLE_TRUNK_Y = -105.0
 TG_PINS = {
     "sample_n": (88.33, -7.471, 2), "sample": (106.33, -8.08, 2),
     "vin": (97.00, -8.271, 3), "dac_top": (105.79, -8.98, 4),
-    # DVDD is the pfet nwell-tap pin: a narrow M2 strip, bbox
-    # (89.425, 3.805)..(89.815, 9.650) at top level (extracted, not
-    # assumed).  The label itself sits on the M1 purpose but the
-    # accessible copper at that point is the M2 strip.
-    "dvdd": (89.62, 9.40, 2),
+    # DVDD is the pfet nwell-tap pin: a narrow M2 strip at tgate-local
+    # x 1.67 running from the tap (y 4.0) up to the shelf at y 9.49
+    # (extracted from dac_logic_checkpoint.gds, not assumed).  The label
+    # itself sits on the M1 purpose but the accessible copper at that
+    # point is the M2 strip.  x moved 89.62 -> 89.67 in 2026-12 when the
+    # tap became a separate diffusion clear of the PMOS (salicide fix).
+    "dvdd": (89.67, 9.40, 2),
 }
 INV1_PINS = {
     "vdd": (111.77, 21.79, 2), "gnd": (111.79, 11.518, 2),

@@ -34,9 +34,11 @@ def check_gds():
     specs = [
         ("dac/layout/dac_top_floorplan.gds", "dac_top_floorplan", 443.0, 270.2),
         ("comparator/layout/strongarm.gds", "strongarm", 83.25, 49.63),
-        ("sar_logic/layout/sar_cells.gds", "sar_logic", 1219.58, 45.66),
-        ("sar_logic/layout/sar_folded.gds", "sar_logic", 457.93, 130.23),
-        ("adc_top/layout/adc_glue.gds", "adc_glue", 42.54, 17.66),
+        # SAR + glue widths as of the 2026-12 tap rework (taps moved off the
+        # output diffusions; nor2/tg got narrower): was 1219.58 / 457.93 / 42.54
+        ("sar_logic/layout/sar_cells.gds", "sar_logic", 1192.53, 45.66),
+        ("sar_logic/layout/sar_folded.gds", "sar_logic", 449.14, 130.23),
+        ("adc_top/layout/adc_glue.gds", "adc_glue", 41.06, 17.66),
         # the chip top is padded out to the full BV padframe slot; its
         # 0/0 boundary IS the DIEAREA from padframe_defs/BV/A13_BV.def,
         # (605 x 1110 since the 2026-11-06 DEF rev), so the bbox is the slot,

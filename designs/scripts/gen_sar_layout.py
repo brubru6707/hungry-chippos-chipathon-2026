@@ -37,7 +37,10 @@ sys.path.insert(0, "/foss/designs/designs/scripts")
 from gen_dac_switch_layout import (  # noqa: E402
     _add_label,
     _add_pcell,
+    _fet_bbox,
+    _fet_cell,
     _fet_params,
+    _fet_place,
     _labels,
     _m1_wire,
     snap_to_grid,
@@ -130,46 +133,80 @@ def _track(top, dbu, li_m1, li_m1lbl, track_y, drops, label=None):
         _add_label(top, dbu, min(xs), track_y, label, li_m1lbl)
 
 
+def _dev(w, sd, g, sub, tap):
+    """One device column spec for _place_rows. sd = [left_name, right_name]
+    (physical sides); tap is _fet_cell's tap mode -- see the salicide note
+    in gen_dac_switch_layout.py: a tap may only butt a diffusion that is on
+    the tap's own supply."""
+    return dict(w=w, sd=sd, g=g, sub=sub, tap=tap)
+
+
 def _place_rows(layout, top, p_specs, n_specs):
     """Place PMOS columns (y=0) and NMOS columns (below, ROW_GAP clear).
-    p_specs/n_specs: list of _fet_params dicts, one per column, left to
-    right with COL_GAP bbox spacing. Returns (pmax, pmin, nmax, nmin) row
-    bbox y-extents in um."""
-    dbu = layout.dbu
-    x = 0.0
-    p_extent = [0.0, 0.0]
-    for i, params in enumerate(p_specs):
-        bb = _probe("pfet", params)
-        _add_pcell(layout, top, "pfet", params, db.Trans(db.Vector(int(round(x / dbu)), 0)))
-        if i == 0:
-            p_extent[0] = bb[1]
-        p_extent[1] = max(p_extent[1], bb[3])
-        x += (bb[2] - bb[0]) + COL_GAP
-    top.flatten(1)
-    pmin, pmax = p_extent[0], p_extent[1]
+    p_specs/n_specs: list of _dev() specs, one per column, left to right.
 
-    x = 0.0
-    nmin = None
-    nmax = None
-    for params in n_specs:
-        bb = _probe("nfet", params)
-        y = pmin - ROW_GAP - bb[3]
-        _add_pcell(layout, top, "nfet", params, db.Trans(db.Vector(int(round(x / dbu)), int(round(y / dbu)))))
-        nmin = (y + bb[1]) if nmin is None else min(nmin, y + bb[1])
-        nmax = (y + bb[3]) if nmax is None else max(nmax, y + bb[3])
-        x += (bb[2] - bb[0]) + COL_GAP
+    Column k of both rows shares one origin x, so each PMOS gate sits
+    directly above its NMOS gate and the POLY gate join is a straight
+    stripe. The column pitch is whatever keeps COL_GAP between neighbouring
+    device bboxes in BOTH rows (the bbox depends on the tap mode: a left
+    tap extends the device to the left, a spaced tap to the right, no tap
+    makes it narrower).
+
+    A PMOS column with tap="none" has its nwell bridged to the PMOS column
+    on its left, whose tap then ties both.
+
+    Returns (pmax, pmin, nmax, nmin) row bbox y-extents in um."""
+    dbu = layout.dbu
+    li_nw = layout.layer(21, 0)
+    assert len(p_specs) == len(n_specs)
+    pdevs = [_fet_cell(layout, "pfet", d["w"], L_GATE, d["sd"], [d["g"]], d["sub"], d["tap"]) for d in p_specs]
+    ndevs = [_fet_cell(layout, "nfet", d["w"], L_GATE, d["sd"], [d["g"]], d["sub"], d["tap"]) for d in n_specs]
+    pbb = [_fet_bbox(c) for c in pdevs]
+    nbb = [_fet_bbox(c) for c in ndevs]
+
+    xs = [0.0]
+    for k in range(1, len(pdevs)):
+        pitch = max(bbs[k - 1][2] + COL_GAP - bbs[k][0] for bbs in (pbb, nbb))
+        xs.append(xs[-1] + round(pitch / 0.005) * 0.005)
+
+    pmin = min(bb[1] for bb in pbb)
+    pmax = max(bb[3] for bb in pbb)
+    nmin = nmax = None
+    for k, x in enumerate(xs):
+        _fet_place(top, pdevs[k], x, 0.0)
+        y = pmin - ROW_GAP - nbb[k][3]
+        _fet_place(top, ndevs[k], x, y)
+        nmin = (y + nbb[k][1]) if nmin is None else min(nmin, y + nbb[k][1])
+        nmax = (y + nbb[k][3]) if nmax is None else max(nmax, y + nbb[k][3])
+
+    def um(v):
+        return int(round(v / dbu))
+
+    for k in range(1, len(pdevs)):
+        if p_specs[k]["tap"] != "none":
+            continue
+        assert p_specs[k - 1]["tap"] != "none", "no tap to tie this nwell to"
+        nwl = db.Region(pdevs[k - 1].begin_shapes_rec(li_nw)).bbox()
+        nwr = db.Region(pdevs[k].begin_shapes_rec(li_nw)).bbox()
+        top.shapes(li_nw).insert(db.Box(
+            um(xs[k - 1]) + nwl.right - um(0.2), max(nwl.bottom, nwr.bottom),
+            um(xs[k]) + nwr.left + um(0.2), min(nwl.top, nwr.top)))
     top.flatten(1)
     return pmax, pmin, nmax, nmin
 
 
 def build_inv(layout, cell_name="inv", pfet_w=1.0, nfet_w=0.5):
-    """inv.sch: XM1 vout vin VDD VDD pfet 1u; XM2 vout vin VSS VSS nfet 0.5u."""
+    """inv.sch: XM1 vout vin VDD VDD pfet 1u; XM2 vout vin VSS VSS nfet 0.5u.
+
+    Sources (VDD/VSS) are the left diffusions with the taps butted to them
+    (tap="left"); the output drains on the right touch no tap."""
     top = layout.create_cell(cell_name)
     dbu = layout.dbu
     li_poly, li_m1, li_m1lbl = layout.layer(30, 0), layout.layer(34, 0), layout.layer(34, 10)
-    pp = _fet_params(pfet_w, L_GATE, ["ps", "pd"], ["pg"], "pvdd")
-    np_ = _fet_params(nfet_w, L_GATE, ["ns", "nd"], ["ng"], "ngnd")
-    pmax, pmin, nmax, nmin = _place_rows(layout, top, [pp], [np_])
+    pmax, pmin, nmax, nmin = _place_rows(
+        layout, top,
+        [_dev(pfet_w, ["ps", "pd"], "pg", "pvdd", "left")],
+        [_dev(nfet_w, ["ns", "nd"], "ng", "ngnd", "left")])
     p, n = _labels(top, li_m1lbl, "p"), _labels(top, li_m1lbl, "n")
 
     _rails(top, dbu, li_m1, li_m1lbl, [p["ps"], p["pvdd"]], [n["ns"], n["ngnd"]], pmax, nmin)
@@ -183,13 +220,18 @@ def build_inv(layout, cell_name="inv", pfet_w=1.0, nfet_w=0.5):
 
 def build_tg(layout, cell_name="tg", pfet_w=1.0, nfet_w=0.5):
     """tg.sch: XM1 A CTRL_B B VDD pfet 1u; XM2 A CTRL B VSS nfet 0.5u.
-    Gates deliberately NOT joined (complementary clocks)."""
+    Gates deliberately NOT joined (complementary clocks).
+
+    Both terminals of both devices are signals, so no tap may touch either
+    diffusion: tap="spaced" draws the nwell / substrate ties as separate
+    diffusions clear of the devices."""
     top = layout.create_cell(cell_name)
     dbu = layout.dbu
     li_m1, li_m1lbl = layout.layer(34, 0), layout.layer(34, 10)
-    pp = _fet_params(pfet_w, L_GATE, ["ps", "pd"], ["pg"], "pvdd")
-    np_ = _fet_params(nfet_w, L_GATE, ["ns", "nd"], ["ng"], "ngnd")
-    pmax, pmin, nmax, nmin = _place_rows(layout, top, [pp], [np_])
+    pmax, pmin, nmax, nmin = _place_rows(
+        layout, top,
+        [_dev(pfet_w, ["ps", "pd"], "pg", "pvdd", "spaced")],
+        [_dev(nfet_w, ["ns", "nd"], "ng", "ngnd", "spaced")])
     p, n = _labels(top, li_m1lbl, "p"), _labels(top, li_m1lbl, "n")
 
     # Only the well/substrate taps go to the rails (A/B are signal terminals).
@@ -208,32 +250,37 @@ def build_tg(layout, cell_name="tg", pfet_w=1.0, nfet_w=0.5):
 
 def build_nand2(layout, cell_name="nand2", pfet_w=1.0, nfet_w=1.0):
     """nand2.sch: parallel PMOS (XM1/XM2, sources=VDD, drains=Z, gates A/B),
-    series NMOS Z -[A]- net1 -[B]- VSS."""
+    series NMOS Z -[A]- net1 -[B]- VSS.
+
+    Taps: both PMOS have VDD on the left diffusion -> tap="left". NMOS col
+    B has VSS on its right diffusion -> tap="right". NMOS col A sits
+    between Z and net1 with no supply terminal -> tap="none"; it shares the
+    p-substrate that col B's tap ties."""
     top = layout.create_cell(cell_name)
     dbu = layout.dbu
     li_poly, li_m1, li_m1lbl = layout.layer(30, 0), layout.layer(34, 0), layout.layer(34, 10)
-    pa = _fet_params(pfet_w, L_GATE, ["ps_a", "pd_a"], ["pg_a"], "pvdd_a")
-    pb = _fet_params(pfet_w, L_GATE, ["ps_b", "pd_b"], ["pg_b"], "pvdd_b")
-    na = _fet_params(nfet_w, L_GATE, ["ns_a", "nd_a"], ["ng_a"], "ngnd_a")
-    nb = _fet_params(nfet_w, L_GATE, ["ns_b", "nd_b"], ["ng_b"], "ngnd_b")
-    pmax, pmin, nmax, nmin = _place_rows(layout, top, [pa, pb], [na, nb])
+    pmax, pmin, nmax, nmin = _place_rows(
+        layout, top,
+        [_dev(pfet_w, ["ps_a", "pd_a"], "pg_a", "pvdd_a", "left"),
+         _dev(pfet_w, ["ps_b", "pd_b"], "pg_b", "pvdd_b", "left")],
+        [_dev(nfet_w, ["ns_a", "nd_a"], "ng_a", "", "none"),
+         _dev(nfet_w, ["ns_b", "nd_b"], "ng_b", "ngnd_b", "right")])
     p, n = _labels(top, li_m1lbl, "p"), _labels(top, li_m1lbl, "n")
 
     _rails(
         top, dbu, li_m1, li_m1lbl,
         [p["ps_a"], p["pvdd_a"], p["ps_b"], p["pvdd_b"]],
-        [n["nd_b"], n["ngnd_a"], n["ngnd_b"]],
+        [n["nd_b"], n["ngnd_b"]],
         pmax, nmin,
     )
     # Series NMOS assignment: Z on col A's left diffusion (ns_a), mid on the
-    # two adjacent inner diffusions (nd_a <-> ns_b), VSS on col B's right
-    # diffusion (nd_b, wired in _rails above). MOS D/S symmetry makes the
-    # left/right choice free; adjacency keeps the mid track narrow.
+    # two inner diffusions (nd_a <-> ns_b), VSS on col B's right diffusion
+    # (nd_b, wired in _rails above, with the substrate tap butted to it).
     z_y = pmin - TRACK0            # upper track: Z = pd_a + pd_b + ns_a
     mid_y = z_y - TRACK_P          # lower track: net1 = nd_a + ns_b
     # ns_a's vertical to z_y passes mid_y's height, but the mid track spans
-    # only [nd_a.x, ns_b.x] and ns_a.x < nd_a.x -- no crossing. pd_b's drop
-    # to z_y stops above mid_y. (Same-reasoning as the DAC nand2 channel.)
+    # only [nd_a.x, ns_b.x] and ns_a.x < nd_a.x -- no crossing. pd_a/pd_b's
+    # drops to z_y stop above mid_y. (Same-reasoning as the DAC nand2 channel.)
     _track(top, dbu, li_m1, li_m1lbl, z_y, [p["pd_a"], p["pd_b"], n["ns_a"]], "Z")
     _track(top, dbu, li_m1, li_m1lbl, mid_y, [n["nd_a"], n["ns_b"]])
     jog = z_y - 2 * TRACK_P
@@ -247,20 +294,26 @@ def build_nand2(layout, cell_name="nand2", pfet_w=1.0, nfet_w=1.0):
 
 def build_nor2(layout, cell_name="nor2", pfet_w=2.0, nfet_w=0.5):
     """nor2.sch: series PMOS VDD -[A]- net1 -[B]- Z (XM2 then XM1),
-    parallel NMOS (XM3/XM4, drains=Z, sources=VSS, gates A/B)."""
+    parallel NMOS (XM3/XM4, drains=Z, sources=VSS, gates A/B).
+
+    Taps: PMOS col A has VDD on its left diffusion -> tap="left". PMOS col
+    B sits between net1 and Z with no supply terminal -> tap="none"; its
+    nwell is bridged to col A's, whose tap ties both. Both NMOS have VSS on
+    the left diffusion -> tap="left"."""
     top = layout.create_cell(cell_name)
     dbu = layout.dbu
     li_poly, li_m1, li_m1lbl = layout.layer(30, 0), layout.layer(34, 0), layout.layer(34, 10)
-    pa = _fet_params(pfet_w, L_GATE, ["ps_a", "pd_a"], ["pg_a"], "pvdd_a")
-    pb = _fet_params(pfet_w, L_GATE, ["ps_b", "pd_b"], ["pg_b"], "pvdd_b")
-    na = _fet_params(nfet_w, L_GATE, ["ns_a", "nd_a"], ["ng_a"], "ngnd_a")
-    nb = _fet_params(nfet_w, L_GATE, ["ns_b", "nd_b"], ["ng_b"], "ngnd_b")
-    pmax, pmin, nmax, nmin = _place_rows(layout, top, [pa, pb], [na, nb])
+    pmax, pmin, nmax, nmin = _place_rows(
+        layout, top,
+        [_dev(pfet_w, ["ps_a", "pd_a"], "pg_a", "pvdd_a", "left"),
+         _dev(pfet_w, ["ps_b", "pd_b"], "pg_b", "", "none")],
+        [_dev(nfet_w, ["ns_a", "nd_a"], "ng_a", "ngnd_a", "left"),
+         _dev(nfet_w, ["ns_b", "nd_b"], "ng_b", "ngnd_b", "left")])
     p, n = _labels(top, li_m1lbl, "p"), _labels(top, li_m1lbl, "n")
 
     _rails(
         top, dbu, li_m1, li_m1lbl,
-        [p["ps_a"], p["pvdd_a"], p["pvdd_b"]],
+        [p["ps_a"], p["pvdd_a"]],
         [n["ns_a"], n["ngnd_a"], n["ns_b"], n["ngnd_b"]],
         pmax, nmin,
     )
@@ -492,7 +545,13 @@ def channel_route(layout, top, pin_list, exports, y_ch0, stagger=0.0):
         else:
             _via_transition(top, dbu, px, py, li_m1, li_v1, li_m2)
         if abs(dx - px) > 0.005:
-            _m2_wire(top, dbu, px, py, dx, py, li_m2)
+            # The jog joins two 0.39um pads with a 0.32um wire. When the
+            # pads are closer than M2.2a's 0.28um but not overlapping (jog
+            # length 0.39..0.67um) the 0.035um steps above and below the
+            # wire face each other across a sub-minimum notch -- draw such a
+            # short jog pad-high so the two pads and the jog are one bar.
+            short = abs(dx - px) < 0.39 + 0.28 + 0.01
+            _m2_wire(top, dbu, px, py, dx, py, li_m2, hw=0.195 if short else 0.16)
             m2_pad(dx, py)  # V2.3c/d: via2 needs a full pad, not the 0.32um wire end
         _via2_hop(top, dbu, dx, py, li_v2, li_m3)
         ty = track_y[net]

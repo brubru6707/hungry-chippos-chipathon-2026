@@ -5,14 +5,17 @@ padring slot BV (605 x 1110 um) from the four proven sub-blocks:
 
   dac/layout/dac_top_floorplan.gds   (dac_top_floorplan, 443.0 x 270.2, M1..M5)
   comparator/layout/strongarm.gds    (strongarm, 83.25 x 49.63, M1/M2 only, dbu=0.005!)
-  sar_logic/layout/sar_folded.gds    (sar_logic 3-row fold, 457.93 x 130.23, poly..M4)
-  adc_top/layout/adc_glue.gds        (adc_glue, 42.54 x 17.66, poly..M3)
+  sar_logic/layout/sar_folded.gds    (sar_logic 3-row fold, 449.14 x 130.23, poly..M4)
+  adc_top/layout/adc_glue.gds        (adc_glue, 41.06 x 17.66, poly..M3)
 
 Floorplan (chip um, origin = slot lower-left):
   SAR   mirrored about the y axis (fold port column faces WEST), bbox
-        x 85..542.93, y 39.77..170; ports = M4 pads at x 91.59..101.99.
-  band  y 170..280: glue (x 339.3..381.84, y 209.6..227.3) + comparator
+        x 85..534.14, y 39.77..170; ports = M4 pads at x 91.59..101.99.
+  band  y 170..280: glue (x 340.78..381.84, y 209.6..227.3) + comparator
         (x 419.99..503.24, y 194.87..244.5) + all inter-block lanes.
+  The SAR and glue are anchored by their PORT columns, not their bboxes
+  (see SAR_PORT_ANCHOR / GLUE_PAD_ANCHOR): regenerating a block with a
+  different width moves its far edge, never the ports the chip routes to.
   DAC   x 80..523, y 280..550.2 (translate +390, +416.87).
   pins  13 labeled M5 pads on the south edge (padring hookup happens at
         chipathon integration; labels are the contract).
@@ -73,11 +76,31 @@ SPACING = {1: 0.31, 2: 0.30, 3: 0.30, 4: 0.30, 5: 0.46}
 
 # ----------------------------------------------------------------------
 # placements
-SAR_MX = 542.93   # chip_x = SAR_MX - local_x (mirror about y axis)
 SAR_DY = 170.0    # chip_y = local_y + SAR_DY
 DAC_DX, DAC_DY = 390.0, 416.87
 CMP_DX, CMP_DY = 460.0, 215.13
-GLUE_DX, GLUE_DY = 339.3, 219.0
+GLUE_DY = 219.0
+# The SAR and glue x placements are derived from where their port columns
+# must land (below), because every chip-level lane is keyed to those x's.
+SAR_PORT_ANCHOR = ("CLK", 91.59)     # chip x of the SAR's CLK fold port
+GLUE_PAD_ANCHOR = ("CLK", 375.21)    # chip x of the glue's CLK pad
+SAR_GDS = "/foss/designs/sar_logic/layout/sar_folded.gds"
+GLUE_GDS = "/foss/designs/adc_top/layout/adc_glue.gds"
+
+
+def _block_labels(path, cell_name, layer):
+    """{text: (x, y)} um for the top-level texts of `cell_name` on `layer`."""
+    ly = db.Layout()
+    ly.read(path)
+    cell = ly.cell(cell_name)
+    li = ly.find_layer(*layer)
+    out = {}
+    if cell is None or li is None:
+        raise RuntimeError("no %s / layer %s in %s" % (cell_name, layer, path))
+    for sh in cell.shapes(li).each():
+        if sh.is_text():
+            out[sh.text.string] = (round(sh.text.x * ly.dbu, 3), round(sh.text.y * ly.dbu, 3))
+    return out
 
 # Padframe variant BV, from adc_top/padframe_defs/BV/A13_BV.def:
 # DIEAREA (0 0) (121000 222000) at 200 dbu/um (rev 2026-11-06 widened BV
@@ -89,27 +112,37 @@ GLUE_DX, GLUE_DY = 339.3, 219.0
 # moving every block down.
 SLOT_W, SLOT_H = 605.0, 1110.0
 
-# SAR fold port column (local fold coords from sar_folded.gds labels)
-SAR_PORTS_LOCAL = {
-    "VDD": (440.94, -3.0), "VSS": (441.74, -0.9),
-    "BIT_7": (442.54, -44.66), "BIT_6": (443.34, -46.05),
-    "BIT_5": (444.13, -47.45), "BIT_4": (444.94, -88.77),
-    "BIT_3": (445.74, -90.17), "BIT_2": (446.54, -91.56),
-    "BIT_1": (447.34, -92.97), "BIT_0": (448.13, -94.36),
-    "EOC": (448.94, -41.86), "RST_N": (449.74, -2.29),
-    "CMP_OUT": (450.54, -43.26), "CLK": (451.34, -0.2),
-}
+# SAR fold port column: M4 label positions (local fold coords) read from
+# sar_folded.gds itself, so a regenerated SAR cannot go stale against a
+# transcribed table. The chip routing needs two things of this column,
+# both asserted here: the west-to-east port ORDER below (every lane
+# ordering in this file is derived from it) and a uniform 0.8 um pitch.
+SAR_PORT_ORDER = ["CLK", "CMP_OUT", "RST_N", "EOC", "BIT_0", "BIT_1", "BIT_2",
+                  "BIT_3", "BIT_4", "BIT_5", "BIT_6", "BIT_7", "VSS", "VDD"]
+SAR_PORTS_LOCAL = {n: xy for n, xy in _block_labels(SAR_GDS, "sar_logic", (46, 10)).items()
+                   if n in SAR_PORT_ORDER}
+assert set(SAR_PORTS_LOCAL) == set(SAR_PORT_ORDER), sorted(SAR_PORTS_LOCAL)
+# chip_x = SAR_MX - local_x (the SAR is mirrored about the y axis)
+SAR_MX = round(SAR_PORT_ANCHOR[1] + SAR_PORTS_LOCAL[SAR_PORT_ANCHOR[0]][0], 3)
 SAR_PORT = {n: (round(SAR_MX - x, 3), round(y + SAR_DY, 3))
             for n, (x, y) in SAR_PORTS_LOCAL.items()}
+assert sorted(SAR_PORT, key=lambda n: SAR_PORT[n][0]) == SAR_PORT_ORDER, \
+    "SAR fold port order changed: %s" % sorted(SAR_PORT, key=lambda n: SAR_PORT[n][0])
+assert all(abs(SAR_PORT[b][0] - SAR_PORT[a][0] - 0.8) < 0.011
+           for a, b in zip(SAR_PORT_ORDER, SAR_PORT_ORDER[1:])), "SAR port pitch is not 0.8 um"
 
 # glue port pads (M3, local label (x, 8.1)); pad order re-cut 2026-07-31
 # so CLK/CMP_OUT/RST_N pad x matches their SAR port x order (see
 # gen_adc_glue_layout.py GLUE_PORTS comment)
-GLUE_PORTS_LOCAL = {
-    "CLK": 35.91, "CMP_OUT": 36.71, "RST_N": 37.51, "CK": 38.31,
-    "SAMPLE": 39.11, "VOUT1": 39.91, "VOUT2": 40.71, "VDD": 41.51,
-    "VSS": 42.31,
-}
+# Like the SAR ports, read from adc_glue.gds rather than transcribed.
+GLUE_PAD_ORDER = ["CLK", "CMP_OUT", "RST_N", "CK", "SAMPLE", "VOUT1", "VOUT2",
+                  "VDD", "VSS"]
+_glue_lbl = _block_labels(GLUE_GDS, "adc_glue", (34, 10))
+GLUE_PORTS_LOCAL = {n: _glue_lbl[n][0] for n in GLUE_PAD_ORDER}
+assert all(abs(_glue_lbl[n][1] - 8.1) < 0.011 for n in GLUE_PAD_ORDER), "glue pad row moved"
+assert sorted(GLUE_PAD_ORDER, key=lambda n: GLUE_PORTS_LOCAL[n]) == GLUE_PAD_ORDER, \
+    "glue pad order changed"
+GLUE_DX = round(GLUE_PAD_ANCHOR[1] - GLUE_PORTS_LOCAL[GLUE_PAD_ANCHOR[0]], 3)
 GLUE_PAD_Y = 8.1 + GLUE_DY               # 227.1
 GLUE_PAD = {n: (round(x + GLUE_DX, 3), GLUE_PAD_Y)
             for n, x in GLUE_PORTS_LOCAL.items()}
@@ -300,10 +333,8 @@ def main():
 
     dac = load_block(layout, "/foss/designs/dac/layout/dac_top_floorplan.gds")
     cmp_ = load_block(layout, "/foss/designs/comparator/layout/strongarm.gds")
-    sar = load_block(layout, "/foss/designs/sar_logic/layout/sar_folded.gds",
-                     "sar_logic")
-    glue = load_block(layout, "/foss/designs/adc_top/layout/adc_glue.gds",
-                      "adc_glue")
+    sar = load_block(layout, SAR_GDS, "sar_logic")
+    glue = load_block(layout, GLUE_GDS, "adc_glue")
 
     # dbu-scaling sanity (strongarm.gds is dbu=0.005)
     cb = cmp_.bbox()
@@ -338,9 +369,10 @@ def main():
     run_checks(rt, block_regions)
 
     # Project boundary on 0/0 = the full BV slot, not our drawn extent.
-    # Inserted BEFORE build_fill so the density fill grid covers the whole
-    # slot: density.drc sums drawn + dt-4 fill over the die area, and the
-    # empty region above the blocks would otherwise sit at 0% metal.
+    # Inserted BEFORE build_fill so that, when ADD_FILL is on, the density
+    # fill grid covers the whole slot: density.drc sums drawn + dt-4 fill
+    # over the die area, and the empty region above the blocks would
+    # otherwise sit at 0% metal.
     drawn = top.bbox()
     assert 0 <= drawn.left * DBU and 0 <= drawn.bottom * DBU \
         and drawn.right * DBU <= SLOT_W and drawn.top * DBU <= SLOT_H, \
@@ -350,7 +382,10 @@ def main():
     top.shapes(layout.layer(0, 0)).insert(
         db.Box(0, 0, um(SLOT_W), um(SLOT_H)))
 
-    build_fill(layout, top)
+    if ADD_FILL:
+        build_fill(layout, top)
+    else:
+        print("  dummy fill: none (added by the organizers at padframe level)")
     check_metal2_blockages(layout, top)
 
     b = top.bbox()
@@ -850,9 +885,16 @@ def build_signal_pins(rt):
         x0, y0, x1, y1 = rects(pin)[0]
         cy, h = (y0 + y1) / 2.0, y1 - y0
         wy = SIG_WEST_Y[net]
-        rt.stack(net, sx, jy, 3, 4)
-        rt.wire(net, 3, sx, wy, sx, jy, w=W3)                 # descend
-        rt.stack(net, sx, wy, 3, 4)
+        if jy - wy < 0.6:
+            # CLK only (jog 23.0, lane 22.6): the two via3 of an M3 descent
+            # would sit 0.14 um apart (V3.2a needs 0.26), and no foreign
+            # lane lies between the jog and the lane for an M3 hop to
+            # clear -- CLK's lane is the highest one. Join them on M4.
+            rt.wire(net, 4, sx, wy, sx, jy, w=W_COL)
+        else:
+            rt.stack(net, sx, jy, 3, 4)
+            rt.wire(net, 3, sx, wy, sx, jy, w=W3)             # descend
+            rt.stack(net, sx, wy, 3, 4)
         lane_m4(rt, net, cx_col, wy, sx)                      # lane west
         rt.stack(net, cx_col, wy, 4, 5)
         top_lvl = climb(rt, net, cx_col, wy, cy, CLIMB_SEG)
@@ -917,7 +959,8 @@ def build_signal_pins(rt):
 
 def build_taps(rt):
     """COMP-11: extra substrate taps for latch-up margin. The comparator
-    block has only ONE tap; add a row of 11 p-substrate taps under the
+    block has only two taps (its VSS tap and the tail device's source
+    tap); add a row of 11 p-substrate taps under the
     VSS band branch (y 174) spanning the glue + comparator region, each
     a copy of strongarm's own DRC/LVS-proven tap stack (COMP 0.48^2 +
     PPLUS 0.8^2 + CONT 0.22^2 under an M1 pad) with a via1..via4 stack
@@ -972,6 +1015,12 @@ NP_ENC = 0.23                     # NPLUS overlap of COMP
 CONT = 0.22                       # GF180 contact is exactly 0.22 square
 CONT_PITCH = 0.6                  # 0.38 space, vs 0.25 min
 CONT_ENC = 0.13                   # COMP overlap of contact, as in build_taps
+# DF.14_LV: every N+ diffusion in the substrate needs a substrate tap
+# within 20 um. The diode sits alone in the north half, ~180 um from the
+# nearest tap, so it gets its own, dropped straight under the channel's
+# VSS M3 bus (x = CH_VSS_X). No west-edge pin stub crosses that bus
+# between y 711.3 and 768.2, so M2 is free at this y.
+DIODE_TAP_Y = 730.0
 
 
 def build_antenna_diode(rt):
@@ -1005,8 +1054,17 @@ def build_antenna_diode(rt):
     rt._add("VIN", 1, box(DIODE_TIE_X - 0.25, DIODE_TIE_Y - 0.25,
                           x0, DIODE_TIE_Y + 0.25))
     rt.stack("VIN", DIODE_TIE_X, DIODE_TIE_Y, 1, 5)
-    print("  VIN antenna diode: %.2f um^2 N+, %d contacts" % (
-        DIODE_W * DIODE_H, n))
+
+    # substrate tap for the diode (same stack as build_taps, up to the
+    # VSS channel bus on M3)
+    tx, ty = CH_VSS_X, DIODE_TAP_Y
+    rt.top.shapes(layout.layer(22, 0)).insert(box(tx - 0.24, ty - 0.24, tx + 0.24, ty + 0.24))
+    rt.top.shapes(layout.layer(31, 0)).insert(box(tx - 0.4, ty - 0.4, tx + 0.4, ty + 0.4))
+    rt.top.shapes(li_cont).insert(box(tx - 0.11, ty - 0.11, tx + 0.11, ty + 0.11))
+    rt.wire("VSS", 1, tx, ty, tx, ty, w=0.6)
+    rt.stack("VSS", tx, ty, 1, 3)
+    print("  VIN antenna diode: %.2f um^2 N+, %d contacts, substrate tap at (%.1f, %.1f)" % (
+        DIODE_W * DIODE_H, n, tx, ty))
 
 
 # The organizers added Metal2 keep-outs at the block corners on 2026-08-31,
@@ -1061,6 +1119,14 @@ def check_metal2_blockages(layout, top):
     print("  Metal2 corner blockages: %d checked, all clear" % n)
 
 
+# Dummy fill is OFF for the submitted block. The integrator asked for it
+# (sscs-ose/sscs-chipathon-2026#18, 2026-11-27: "remove all dummy layers.
+# These will be added at the top level"): fill is generated once for the
+# whole padframe, and a block that brings its own dt-4 shapes gets filled
+# twice. Without it the standalone density deck fails the whole-die
+# minimums, as expected for a block; build_fill is kept so that check can
+# still be reproduced locally by flipping this to True.
+ADD_FILL = False
 FILL_SIZE = 3.0
 FILL_PITCH = 3.8
 FILL_MARGIN = 1.0
